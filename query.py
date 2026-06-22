@@ -6,6 +6,8 @@ from langchain_community.vectorstores import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_openai import ChatOpenAI
 
+from tavily import TavilyClient
+
 # =====================================================
 # CONFIG
 # =====================================================
@@ -13,11 +15,13 @@ from langchain_openai import ChatOpenAI
 load_dotenv()
 
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 
 if not NVIDIA_API_KEY:
-    raise Exception(
-        "NVIDIA_API_KEY not found in .env file"
-    )
+    raise Exception("NVIDIA_API_KEY missing in .env")
+
+if not TAVILY_API_KEY:
+    raise Exception("TAVILY_API_KEY missing in .env")
 
 VECTOR_DB_DIR = "vectordb"
 
@@ -27,8 +31,10 @@ CHAT_MODEL = "meta/llama-3.3-70b-instruct"
 
 BASE_URL = "https://integrate.api.nvidia.com/v1"
 
+SIMILARITY_THRESHOLD = 1.2
+
 # =====================================================
-# LOAD VECTOR DB
+# LOAD EMBEDDINGS
 # =====================================================
 
 print("Loading embedding model...")
@@ -37,6 +43,10 @@ embeddings = HuggingFaceEmbeddings(
     model_name=EMBEDDING_MODEL
 )
 
+# =====================================================
+# LOAD VECTOR DB
+# =====================================================
+
 print("Loading vector database...")
 
 db = Chroma(
@@ -44,97 +54,263 @@ db = Chroma(
     embedding_function=embeddings
 )
 
-retriever = db.as_retriever(
-    search_kwargs={"k": 5}
-)
+# =====================================================
+# NVIDIA NIM
+# =====================================================
 
-# =====================================================
-# NVIDIA NIM LLM
-# =====================================================
+print("Connecting to NVIDIA NIM...")
 
 llm = ChatOpenAI(
     model=CHAT_MODEL,
     api_key=NVIDIA_API_KEY,
     base_url=BASE_URL,
     temperature=0.2,
-    max_tokens=1024,
+    max_tokens=1200,
 )
 
-print("\nRAG System Ready")
-print("Type 'exit' to quit\n")
+# =====================================================
+# TAVILY
+# =====================================================
+
+tavily = TavilyClient(
+    api_key=TAVILY_API_KEY
+)
 
 # =====================================================
-# CHAT LOOP
+# KB SEARCH
 # =====================================================
+
+def search_kb(question):
+
+    try:
+
+        results = db.similarity_search_with_score(
+            question,
+            k=5
+        )
+
+        if not results:
+            return False, "", []
+
+        best_score = results[0][1]
+
+        print(f"\nBest similarity score: {best_score}")
+
+        if best_score > SIMILARITY_THRESHOLD:
+            return False, "", []
+
+        context = "\n\n".join(
+            doc.page_content
+            for doc, score in results
+        )
+
+        docs = [
+            doc
+            for doc, score in results
+        ]
+
+        return True, context, docs
+
+    except Exception as e:
+
+        print(f"KB Search Error: {e}")
+
+        return False, "", []
+
+# =====================================================
+# WEB SEARCH
+# =====================================================
+
+def search_web(question):
+
+    print("\nSearching the web...")
+
+    response = tavily.search(
+        query=question,
+        search_depth="advanced",
+        max_results=5
+    )
+
+    results = response.get(
+        "results",
+        []
+    )
+
+    context = ""
+
+    for item in results:
+
+        context += f"""
+TITLE:
+{item.get('title','')}
+
+URL:
+{item.get('url','')}
+
+CONTENT:
+{item.get('content','')}
+
+-----------------------------------------
+"""
+
+    return context, results
+
+# =====================================================
+# MAIN LOOP
+# =====================================================
+
+print("\n" + "=" * 80)
+print("HYBRID RAG READY")
+print("=" * 80)
+
+print("\nType 'exit' to quit.")
 
 while True:
 
-    question = input("\nQuestion: ")
+    question = input("\nQuestion: ").strip()
 
     if question.lower() in ["exit", "quit"]:
         break
 
-    docs = retriever.invoke(question)
+    # ---------------------------------
+    # SEARCH KB
+    # ---------------------------------
 
-    if not docs:
-        print("\nNo relevant documents found.")
-        continue
-
-    context = "\n\n".join(
-        doc.page_content
-        for doc in docs
+    kb_found, kb_context, kb_docs = search_kb(
+        question
     )
 
-    prompt = f"""
-You are a helpful assistant.
+    web_context = ""
+    web_sources = []
 
-Answer ONLY using the supplied context.
+    if kb_found:
 
-If the answer cannot be found in the context,
-say:
+        print("\nUsing Knowledge Base")
 
-"I could not find that information in the knowledge base."
+        prompt = f"""
+You are an expert assistant.
 
-CONTEXT:
-{context}
+Answer ONLY from the supplied knowledge base.
+
+KNOWLEDGE BASE:
+
+{kb_context}
 
 QUESTION:
+
 {question}
 
 ANSWER:
 """
 
+    else:
+
+        print("\nKnowledge Base miss.")
+        print("Falling back to Web Search.")
+
+        web_context, web_sources = search_web(
+            question
+        )
+
+        prompt = f"""
+You are an expert research assistant.
+
+Answer using the web search results.
+
+QUESTION:
+{question}
+
+WEB SEARCH RESULTS:
+
+{web_context}
+
+Provide a clear answer.
+
+At the end mention:
+'Source: Web Search'
+"""
+
+    # ---------------------------------
+    # GENERATE RESPONSE
+    # ---------------------------------
+
     try:
 
         response = llm.invoke(prompt)
 
-        print("\n" + "=" * 80)
+        print("\n")
+        print("=" * 80)
         print("ANSWER")
         print("=" * 80)
 
         print(response.content)
 
-        print("\n" + "=" * 80)
-        print("SOURCES")
-        print("=" * 80)
+        print("\n")
 
-        for idx, doc in enumerate(docs, start=1):
+        # ---------------------------------
+        # KB SOURCES
+        # ---------------------------------
 
-            source = doc.metadata.get(
-                "source",
-                "Unknown"
-            )
+        if kb_found:
 
-            page = doc.metadata.get(
-                "page",
-                "N/A"
-            )
+            print("=" * 80)
+            print("KNOWLEDGE BASE SOURCES")
+            print("=" * 80)
 
-            print(
-                f"{idx}. {source} (page {page})"
-            )
+            shown = set()
+
+            for idx, doc in enumerate(
+                kb_docs,
+                start=1
+            ):
+
+                source = doc.metadata.get(
+                    "source",
+                    "Unknown"
+                )
+
+                page = doc.metadata.get(
+                    "page",
+                    "N/A"
+                )
+
+                key = f"{source}-{page}"
+
+                if key in shown:
+                    continue
+
+                shown.add(key)
+
+                print(
+                    f"{idx}. {source} (page {page})"
+                )
+
+        # ---------------------------------
+        # WEB SOURCES
+        # ---------------------------------
+
+        else:
+
+            print("=" * 80)
+            print("WEB SOURCES")
+            print("=" * 80)
+
+            for idx, src in enumerate(
+                web_sources,
+                start=1
+            ):
+
+                print(
+                    f"{idx}. {src.get('title','No Title')}"
+                )
+
+                print(
+                    f"   {src.get('url','No URL')}"
+                )
+
+                print()
 
     except Exception as e:
 
-        print("\nERROR:")
+        print("\nERROR")
         print(str(e))
